@@ -39,6 +39,8 @@ typedef struct {
     double   ent_before, ent_after;   // Shannon entropy, bits/byte
     bool     data_only_layout;     // no encrypted instructions; bounded data/string/padding validation passed
     bool     tail_call_layout;     // validated stack-restoring tail branch into an arm64 import stub
+    bool     text_code_layout;     // overall entropy >= 7.5 (e.g. large __const), but __TEXT,__text decrypted cleanly
+    double   text_ent_after;       // Shannon entropy of decrypted __TEXT,__text when text_code_layout is evaluated
     double   ms;
 } fp_attempt_t;
 

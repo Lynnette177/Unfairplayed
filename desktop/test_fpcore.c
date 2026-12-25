@@ -103,6 +103,110 @@ static void test_export_removes_32bit_and_preserves_64bit(void) {
     close(in);unlink(source);unlink(output);free(result);free(image);
 }
 
+static void fill_prng(uint8_t *buf, size_t len, uint32_t seed) {
+    uint32_t rng = seed;
+    for (size_t i = 0; i < len; i++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        buf[i] = (uint8_t)rng;
+    }
+}
+
+static void test_high_entropy_const_with_valid_text_section(void) {
+    // Simulate a framework like GDVKeySDK: normal arm64 __TEXT,__text plus a large
+    // high-entropy __TEXT,__const that keeps whole-range entropy >= 7.5.
+    const size_t start = 0x4000, text_size = 0x4000, const_size = 0x1c000;
+    const size_t amount = text_size + const_size, length = start + amount;
+    uint8_t *image = calloc(length, 1), *plain = calloc(amount, 1);
+    assert(image && plain);
+    struct mach_header_64 *mh = (void *)image;
+    *mh = (struct mach_header_64){.magic=MH_MAGIC_64, .cputype=CPU_TYPE_ARM64, .filetype=MH_DYLIB, .ncmds=2};
+    struct segment_command_64 *seg = (void *)(mh + 1);
+    seg->cmd = LC_SEGMENT_64; seg->cmdsize = sizeof *seg + 2 * sizeof(struct section_64);
+    memcpy(seg->segname, "__TEXT", 6); seg->filesize = length; seg->vmsize = length; seg->nsects = 2;
+    struct section_64 *sections = (void *)(seg + 1);
+    memcpy(sections[0].sectname, "__text", 6); memcpy(sections[0].segname, "__TEXT", 6);
+    sections[0].offset = start; sections[0].size = text_size;
+    sections[0].flags = S_REGULAR | S_ATTR_PURE_INSTRUCTIONS;
+    memcpy(sections[1].sectname, "__const", 7); memcpy(sections[1].segname, "__TEXT", 6);
+    sections[1].offset = start + text_size; sections[1].size = const_size;
+    sections[1].flags = S_REGULAR;
+    struct encryption_info_command_64 *enc = (void *)((uint8_t *)seg + seg->cmdsize);
+    *enc = (struct encryption_info_command_64){.cmd=LC_ENCRYPTION_INFO_64, .cmdsize=sizeof *enc,
+                                              .cryptoff=start, .cryptsize=amount, .cryptid=1};
+    mh->sizeofcmds = seg->cmdsize + sizeof *enc;
+
+    // Ciphertext across the entire encrypted range.
+    fill_prng(image + start, amount, 0x13579bdf);
+    // Decrypted __text: normal arm64 code (low entropy, RET + PACIBSP words).
+    uint32_t *code = (void *)plain;
+    for (size_t i = 0; i < text_size / 4; i++) {
+        if (i % 16 == 0) code[i] = 0xd503237f;      // pacibsp
+        else if (i % 16 == 15) code[i] = 0xd65f03c0; // ret
+        else code[i] = 0xd503201f;                   // nop
+    }
+    // Decrypted __const: high-entropy constant tables / compressed data.
+    fill_prng(plain + text_size, const_size, 0x2468ace1);
+
+    assert(entropy(image + start, amount) > 7.9);
+    assert(entropy(plain, amount) >= 7.5);
+    assert(code_words(plain, amount) > code_words(image + start, amount));
+
+    char path[] = "/tmp/unfairplayed-high-const.XXXXXX";
+    int fd = mkstemp(path); assert(fd >= 0);
+    save_fixture(fd, image, length);
+    fp_slice_t slice; int count = 0; char error[128] = {0};
+    assert(fp_parse(path, &slice, 1, &count, error, sizeof error) == 0 && count == 1);
+
+    double text_ent = 0;
+    assert(text_section_plaintext_valid(fd, &slice, image + start, plain, &text_ent));
+    assert(text_ent < 7.5);
+
+    // Reject wrong-key high-entropy garbage in __text even if a RET word appears.
+    uint8_t *bad_plain = malloc(amount); assert(bad_plain);
+    memcpy(bad_plain, plain, amount);
+    fill_prng(bad_plain, text_size, 0x99887766);
+    uint32_t ret_word = 0xd65f03c0;
+    memcpy(bad_plain, &ret_word, 4);
+    assert(!text_section_plaintext_valid(fd, &slice, image + start, bad_plain, &text_ent));
+
+    // Reject zero-filled __text.
+    memset(bad_plain, 0, text_size);
+    assert(!text_section_plaintext_valid(fd, &slice, image + start, bad_plain, &text_ent));
+
+    // Reject unchanged __text (only __const changed).
+    memcpy(bad_plain, image + start, text_size);
+    assert(!text_section_plaintext_valid(fd, &slice, image + start, bad_plain, &text_ent));
+    free(bad_plain);
+
+    // Reject non-instruction __text section.
+    sections[0].flags = S_REGULAR; save_fixture(fd, image, length);
+    assert(!text_section_plaintext_valid(fd, &slice, image + start, plain, &text_ent));
+    sections[0].flags = S_REGULAR | S_ATTR_PURE_INSTRUCTIONS;
+
+    // Small __text (< 4096 bytes) requires >= 2 new code words and >= 0.5 entropy drop.
+    sections[0].size = 256; save_fixture(fd, image, length);
+    assert(text_section_plaintext_valid(fd, &slice, image + start, plain, &text_ent));
+    uint8_t *one_ret = calloc(amount, 1); assert(one_ret);
+    memcpy(one_ret, plain, amount);
+    for (size_t i = 0; i < 64; i++) ((uint32_t *)one_ret)[i] = 0xd503201f;
+    ((uint32_t *)one_ret)[0] = 0xd65f03c0; // only 1 code word
+    assert(!text_section_plaintext_valid(fd, &slice, image + start, one_ret, &text_ent));
+    free(one_ret);
+
+    // Verify attempt_looks_decrypted gates text_code_layout on all invariants.
+    fp_attempt_t a = {.mremap_ret=0, .pages_total=1760, .pages_ok=1760, .changed=true,
+                      .ret_before=0, .ret_after=13526, .ent_before=8.0, .ent_after=7.842,
+                      .text_code_layout=true, .text_ent_after=6.8};
+    assert(attempt_looks_decrypted(&a));
+    a.text_code_layout = false; assert(!attempt_looks_decrypted(&a));
+    a.text_code_layout = true; a.pages_ok = 1759; assert(!attempt_looks_decrypted(&a));
+    a.pages_ok = 1760; a.mremap_ret = -1; assert(!attempt_looks_decrypted(&a));
+    a.mremap_ret = 0; a.changed = false; assert(!attempt_looks_decrypted(&a));
+    a.changed = true; a.ent_before = 7.8; assert(!attempt_looks_decrypted(&a));
+
+    close(fd); unlink(path); free(image); free(plain);
+}
+
 int main(void) {
     const size_t length = 0x8000, start = 0x4000, amount = 0x4000;
     uint8_t *image = calloc(length, 1), *plain = calloc(amount, 1);
@@ -157,6 +261,7 @@ int main(void) {
     close(fd); unlink(file); free(image); free(plain);
     test_tail_call_without_ret();
     test_export_removes_32bit_and_preserves_64bit();
+    test_high_entropy_const_with_valid_text_section();
     puts("Data-only layout and incomplete/zero-page rejection checks passed");
     return 0;
 }

@@ -386,6 +386,76 @@ static bool tail_call_plaintext_valid(int fd, const fp_slice_t *s, const uint8_t
     return false;
 }
 
+// A framework with large high-entropy read-only data (for example embedded
+// tables or compressed assets in __TEXT,__const) can keep overall entropy of
+// the encrypted range >= 7.5 even after __TEXT,__text decrypts cleanly.
+// Validate the encrypted overlap of __TEXT,__text directly: its bytes must
+// change, gain arm64 return/PAC instructions, and drop to normal code entropy.
+static bool text_section_plaintext_valid(int fd, const fp_slice_t *s, const uint8_t *orig,
+                                         const uint8_t *plain, double *text_ent_after_out) {
+    if (text_ent_after_out) *text_ent_after_out = 0;
+    if (!orig || !plain || !s->cryptsize ||
+        s->cryptoff > s->slice_size || s->cryptsize > s->slice_size - s->cryptoff) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || s->slice_off > (uint64_t)st.st_size ||
+        s->slice_size > (uint64_t)st.st_size - s->slice_off) return false;
+    struct mach_header_64 mh;
+    if (s->slice_size < sizeof mh || !pread_full(fd, &mh, sizeof mh, s->slice_off) ||
+        mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64 ||
+        mh.sizeofcmds > 16 * 1024 * 1024 || mh.sizeofcmds > s->slice_size - sizeof mh) return false;
+    uint8_t *commands = malloc(mh.sizeofcmds);
+    if (!commands || !pread_full(fd, commands, mh.sizeofcmds, s->slice_off + sizeof mh)) {
+        free(commands); return false;
+    }
+    struct section_64 text = {0};
+    bool found_text = false, valid = true;
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < mh.ncmds && valid; i++) {
+        if (pos > mh.sizeofcmds || mh.sizeofcmds - pos < sizeof(struct load_command)) { valid = false; break; }
+        const struct load_command *lc = (const void *)(commands + pos);
+        if (lc->cmdsize < sizeof *lc || lc->cmdsize > mh.sizeofcmds - pos) { valid = false; break; }
+        if (lc->cmd == LC_SEGMENT_64) {
+            if (lc->cmdsize < sizeof(struct segment_command_64)) { valid = false; break; }
+            const struct segment_command_64 *segment = (const void *)lc;
+            if (segment->nsects > (lc->cmdsize - sizeof *segment) / sizeof(struct section_64)) { valid = false; break; }
+            if (!strncmp(segment->segname, "__TEXT", 16)) {
+                const struct section_64 *sections = (const void *)(segment + 1);
+                for (uint32_t j = 0; j < segment->nsects; j++) {
+                    const struct section_64 *v = &sections[j];
+                    if (!strncmp(v->segname, "__TEXT", 16) && !strncmp(v->sectname, "__text", 16)) {
+                        if (found_text) { valid = false; break; }
+                        text = *v; found_text = true;
+                    }
+                }
+            }
+        }
+        pos += lc->cmdsize;
+    }
+    free(commands);
+    if (!valid || pos != mh.sizeofcmds || !found_text || text.size < 4 ||
+        (text.flags & SECTION_TYPE) != S_REGULAR || !(text.flags & S_ATTR_PURE_INSTRUCTIONS) ||
+        text.offset > s->slice_size || text.size > s->slice_size - text.offset ||
+        text.offset % 4 || text.size % 4) return false;
+
+    const uint64_t begin = s->cryptoff, end = begin + s->cryptsize;
+    const uint64_t start = text.offset > begin ? text.offset : begin;
+    const uint64_t stop = text.offset + text.size < end ? text.offset + text.size : end;
+    if (stop <= start) return false;
+    const uint64_t len = stop - start;
+    const uint8_t *orig_text = orig + (start - begin);
+    const uint8_t *plain_text = plain + (start - begin);
+    if (memcmp(orig_text, plain_text, len) == 0) return false;
+
+    const uint32_t before_words = code_words(orig_text, len);
+    const uint32_t after_words = code_words(plain_text, len);
+    const double ent_before = entropy(orig_text, len);
+    const double ent_after = entropy(plain_text, len);
+    if (text_ent_after_out) *text_ent_after_out = ent_after;
+    if (after_words <= before_words || ent_after >= 7.5) return false;
+    if (len >= 4096) return ent_before > 7.9;
+    return ent_after < ent_before - 0.5 && after_words - before_words >= 2;
+}
+
 int fp_attempt(const char *path, const fp_slice_t *s, int mode, bool addsigs, uint8_t *out, fp_attempt_t *res) {
     memset(res, 0, sizeof *res);
     res->mode = mode; res->addsigs = addsigs; res->mremap_ret = -1;
@@ -442,10 +512,13 @@ int fp_attempt(const char *path, const fp_slice_t *s, int mode, bool addsigs, ui
         res->changed = memcmp(orig, dec, s->cryptsize) != 0;
         res->ret_after = code_words(dec, s->cryptsize);
         res->ent_after = entropy(dec, s->cryptsize);
-        if (res->pages_ok == res->pages_total && res->changed &&
-            res->ret_after <= res->ret_before && res->ent_after < 7.5) {
-            res->data_only_layout = data_only_plaintext_valid(fd, s, dec);
-            res->tail_call_layout = tail_call_plaintext_valid(fd, s, dec);
+        if (res->pages_ok == res->pages_total && res->changed) {
+            if (res->ret_after <= res->ret_before && res->ent_after < 7.5) {
+                res->data_only_layout = data_only_plaintext_valid(fd, s, dec);
+                res->tail_call_layout = tail_call_plaintext_valid(fd, s, dec);
+            } else if (res->ret_after > res->ret_before && res->ent_after >= 7.5) {
+                res->text_code_layout = text_section_plaintext_valid(fd, s, orig, dec, &res->text_ent_after);
+            }
         }
     }
     free(orig);
@@ -459,24 +532,31 @@ int fp_attempt(const char *path, const fp_slice_t *s, int mode, bool addsigs, ui
 void fp_attempt_describe(const fp_attempt_t *a, char *buf, size_t len) {
     snprintf(buf, len,
              "%s%s: sig=%s mmap=%s mremap=%d(errno %d %s) pages=%llu/%llu firstfail=kr%d@0x%llx changed=%d "
-             "code-words %u->%u entropy %.3f->%.3f data-only=%d tail-call=%d (%.0f ms)",
+             "code-words %u->%u entropy %.3f->%.3f data-only=%d tail-call=%d text-code=%d(%.3f) (%.0f ms)",
              fp_mode_name(a->mode), a->addsigs ? "+sigs" : "",
              a->addsigs ? (a->sig_errno ? strerror(a->sig_errno) : "ok") : "-",
              a->mmap_errno ? strerror(a->mmap_errno) : "ok",
              a->mremap_ret, a->mremap_errno, a->mremap_errno ? strerror(a->mremap_errno) : "ok",
              (unsigned long long)a->pages_ok, (unsigned long long)a->pages_total,
              a->first_fail_kr, (unsigned long long)a->first_fail_off, a->changed,
-             a->ret_before, a->ret_after, a->ent_before, a->ent_after, a->data_only_layout, a->tail_call_layout, a->ms);
+             a->ret_before, a->ret_after, a->ent_before, a->ent_after, a->data_only_layout, a->tail_call_layout,
+             a->text_code_layout, a->text_ent_after, a->ms);
 }
 
 static bool attempt_looks_decrypted(const fp_attempt_t *a) {
     // Instruction counting is a heuristic, not a requirement for data-only text.
-    // Both branches still require successful remapping, complete reads and a
-    // changed low-entropy result; the fallbacks additionally validate data layout
-    // or a stack-restoring tail call into an import stub.
-    return a->mremap_ret == 0 && a->pages_total > 0 && a->pages_ok == a->pages_total && a->changed &&
-           a->ent_before > 7.9 && a->ent_after < 7.5 &&
-           (a->ret_after > a->ret_before || a->data_only_layout || a->tail_call_layout);
+    // All branches require successful remapping, complete reads, changed bytes,
+    // and high ciphertext entropy before decryption. When large high-entropy
+    // constants (e.g. __TEXT,__const) keep overall entropy >= 7.5, text_code_layout
+    // validates low entropy and new arm64 code words specifically within __TEXT,__text.
+    if (a->mremap_ret != 0 || a->pages_total == 0 || a->pages_ok != a->pages_total ||
+        !a->changed || a->ent_before <= 7.9) {
+        return false;
+    }
+    if (a->ent_after < 7.5) {
+        return a->ret_after > a->ret_before || a->data_only_layout || a->tail_call_layout;
+    }
+    return a->text_code_layout;
 }
 
 int fp_probe_file(const char *path, const int *modes, int nmodes, fp_log_t log, void *ctx) {
